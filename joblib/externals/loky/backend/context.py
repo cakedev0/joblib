@@ -38,6 +38,11 @@ _DEFAULT_START_METHOD = None
 # It should not change during the lifetime of the program.
 physical_cores_cache = None
 
+# Similar cache for the number of physical cores restricted to a given CPU
+# affinity mask (as a frozenset of logical CPU ids), see
+# `_count_physical_cores_affinity`.
+physical_cores_affinity_cache = {}
+
 
 def get_context(method=None):
     # Try to overload the default context
@@ -90,10 +95,16 @@ def cpu_count(only_physical_cores=False):
 
     If ``only_physical_cores`` is True, return the number of physical cores
     instead of the number of logical cores (hyperthreading / SMT). Note that
-    this option is not enforced if the number of usable cores is controlled in
-    any other way such as: process affinity, Cgroup restricted CPU bandwidth
-    or the LOKY_MAX_CPU_COUNT environment variable. If the number of physical
-    cores is not found, return the number of logical cores.
+    this option is not enforced if the number of usable cores is controlled
+    by a Cgroup restricted CPU bandwidth or the LOKY_MAX_CPU_COUNT
+    environment variable. If the number of physical cores is not found,
+    return the number of logical cores.
+
+    On Linux, when the number of usable cores is restricted by process
+    affinity (e.g. via ``taskset``), ``only_physical_cores=True`` still
+    collapses hyper-threading / SMT sibling logical CPUs that share the
+    same physical core, so that e.g. pinning a process to 2 SMT siblings
+    of a single physical core is reported as 1 physical core.
 
     Note that on Windows, the returned number of CPUs cannot exceed 61 (or 60 for
     Python < 3.10), see:
@@ -118,7 +129,25 @@ def cpu_count(only_physical_cores=False):
         return aggregate_cpu_count
 
     if cpu_count_user < os_cpu_count:
-        # Respect user setting
+        # Respect user setting. On Linux, when (some of) the restriction
+        # comes from CPU affinity, try to collapse SMT/hyper-threading
+        # sibling logical CPUs sharing the same physical core, so that e.g.
+        # pinning a process to 2 SMT siblings of a single physical core
+        # (`taskset -c 0,1`) is not mistaken for 2 physical cores. See
+        # https://github.com/joblib/loky/issues/639.
+        if sys.platform == "linux":
+            cpu_affinity_set = _cpu_count_affinity_set()
+            if (
+                cpu_affinity_set is not None
+                and len(cpu_affinity_set) < os_cpu_count
+            ):
+                cpu_count_physical, exception = _count_physical_cores_affinity(
+                    cpu_affinity_set
+                )
+                if cpu_count_physical != "not found":
+                    return max(min(cpu_count_physical, cpu_count_user), 1)
+                _warn_physical_cores_not_found(exception)
+
         return max(cpu_count_user, 1)
 
     cpu_count_physical, exception = _count_physical_cores()
@@ -126,6 +155,12 @@ def cpu_count(only_physical_cores=False):
         return cpu_count_physical
 
     # Fallback to default behavior
+    _warn_physical_cores_not_found(exception)
+
+    return aggregate_cpu_count
+
+
+def _warn_physical_cores_not_found(exception):
     if exception is not None:
         # warns only the first time
         warnings.warn(
@@ -137,30 +172,40 @@ def cpu_count(only_physical_cores=False):
         )
         traceback.print_tb(exception.__traceback__)
 
-    return aggregate_cpu_count
-
 
 def _cpu_count_cgroup(os_cpu_count):
     # Cgroup CPU bandwidth limit available in Linux since 2.6 kernel
     cpu_max_fname = "/sys/fs/cgroup/cpu.max"
     cfs_quota_fname = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
     cfs_period_fname = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+
+    cpu_quota_us = None
+    cpu_period_us = None
+
     if os.path.exists(cpu_max_fname):
         # cgroup v2
         # https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
         with open(cpu_max_fname) as fh:
-            cpu_quota_us, cpu_period_us = fh.read().strip().split()
-    elif os.path.exists(cfs_quota_fname) and os.path.exists(cfs_period_fname):
-        # cgroup v1
-        # https://www.kernel.org/doc/html/latest/scheduler/sched-bwc.html#management
-        with open(cfs_quota_fname) as fh:
-            cpu_quota_us = fh.read().strip()
-        with open(cfs_period_fname) as fh:
-            cpu_period_us = fh.read().strip()
-    else:
-        # No Cgroup CPU bandwidth limit (e.g. non-Linux platform)
-        cpu_quota_us = "max"
-        cpu_period_us = 100_000  # unused, for consistency with default values
+            # Parse the quota and period values
+            parts = fh.read().strip().split()
+            if len(parts) == 2:
+                cpu_quota_us, cpu_period_us = parts
+            # If len(parts) != 2, leave as None and fall back to v1
+
+    # If we didn't get values from cgroup v2, try cgroup v1
+    if cpu_quota_us is None or cpu_period_us is None:
+        if os.path.exists(cfs_quota_fname) and os.path.exists(
+            cfs_period_fname
+        ):
+            # cgroup v1
+            # https://www.kernel.org/doc/html/latest/scheduler/sched-bwc.html#management
+            with open(cfs_quota_fname) as fh:
+                cpu_quota_us = fh.read().strip()
+            with open(cfs_period_fname) as fh:
+                cpu_period_us = fh.read().strip()
+        else:
+            # No Cgroup CPU bandwidth limit (e.g. non-Linux platform)
+            cpu_quota_us = "max"
 
     if cpu_quota_us == "max":
         # No active Cgroup quota on a Cgroup-capable platform
@@ -172,15 +217,31 @@ def _cpu_count_cgroup(os_cpu_count):
             return math.ceil(cpu_quota_us / cpu_period_us)
         else:  # pragma: no cover
             # Setting a negative cpu_quota_us value is a valid way to disable
-            # cgroup CPU bandwith limits
+            # cgroup CPU bandwidth limits
             return os_cpu_count
 
 
 def _cpu_count_affinity(os_cpu_count):
     # Number of available CPUs given affinity settings
+    cpu_affinity_set = _cpu_count_affinity_set()
+    if cpu_affinity_set is not None:
+        return len(cpu_affinity_set)
+
+    # This can happen for platforms that do not implement any kind of CPU
+    # affinity such as macOS-based platforms.
+    return os_cpu_count
+
+
+def _cpu_count_affinity_set():
+    """Return the current CPU affinity mask as a set of logical CPU ids.
+
+    Return None if the affinity mask cannot be determined on this platform,
+    for instance because neither `os.sched_getaffinity` nor `psutil` are
+    available.
+    """
     if hasattr(os, "sched_getaffinity"):
         try:
-            return len(os.sched_getaffinity(0))
+            return os.sched_getaffinity(0)
         except NotImplementedError:
             pass
 
@@ -191,7 +252,7 @@ def _cpu_count_affinity(os_cpu_count):
 
         p = psutil.Process()
         if hasattr(p, "cpu_affinity"):
-            return len(p.cpu_affinity())
+            return set(p.cpu_affinity())
 
     except ImportError:  # pragma: no cover
         if (
@@ -207,9 +268,7 @@ def _cpu_count_affinity(os_cpu_count):
                 "Please install psutil or explictly set LOKY_MAX_CPU_COUNT."
             )
 
-    # This can happen for platforms that do not implement any kind of CPU
-    # infinity such as macOS-based platforms.
-    return os_cpu_count
+    return None
 
 
 def _cpu_count_user(os_cpu_count):
@@ -247,6 +306,8 @@ def _count_physical_cores():
             cpu_count_physical = _count_physical_cores_win32()
         elif sys.platform == "darwin":
             cpu_count_physical = _count_physical_cores_darwin()
+        elif sys.platform.startswith("freebsd"):
+            cpu_count_physical = _count_physical_cores_freebsd()
         else:
             raise NotImplementedError(f"unsupported platform: {sys.platform}")
 
@@ -264,42 +325,119 @@ def _count_physical_cores():
     return cpu_count_physical, exception
 
 
-def _count_physical_cores_linux():
+def _count_physical_cores_linux(cpu_set=None):
+    """Return the number of distinct physical cores on Linux.
+
+    A physical core is identified by its (socket, core id) pair: core id
+    alone is only guaranteed unique within a socket, so a multi-socket
+    machine can otherwise under-count cores that share the same core id
+    across sockets.
+
+    If `cpu_set` is not None, only the logical CPUs it contains are
+    considered, which also collapses SMT/hyper-threading sibling logical
+    CPUs that share the same physical core.
+    """
     try:
         cpu_info = subprocess.run(
-            "lscpu --parse=core".split(), capture_output=True, text=True
+            "lscpu --parse=CPU,CORE,SOCKET".split(),
+            capture_output=True,
+            text=True,
         )
-        cpu_info = cpu_info.stdout.splitlines()
-        cpu_info = {line for line in cpu_info if not line.startswith("#")}
-        return len(cpu_info)
-    except:
+        lines = [
+            line
+            for line in cpu_info.stdout.splitlines()
+            if line and not line.startswith("#")
+        ]
+        if not lines:
+            raise ValueError("no output from lscpu")
+
+        cores = set()
+        for line in lines:
+            cpu_str, core_str, socket_str = line.split(",")[:3]
+            if cpu_set is None or int(cpu_str) in cpu_set:
+                cores.add((socket_str, core_str))
+        return len(cores)
+    except Exception:
         pass  # fallback to /proc/cpuinfo
 
     cpu_info = subprocess.run(
         "cat /proc/cpuinfo".split(), capture_output=True, text=True
     )
-    cpu_info = cpu_info.stdout.splitlines()
-    cpu_info = {line for line in cpu_info if line.startswith("core id")}
-    return len(cpu_info)
+    cores = set()
+    processor = core_id = physical_id = None
+    for line in cpu_info.stdout.splitlines() + [""]:
+        if line.startswith("processor"):
+            processor = int(line.split(":")[1].strip())
+        elif line.startswith("core id"):
+            core_id = line.split(":")[1].strip()
+        elif line.startswith("physical id"):
+            physical_id = line.split(":")[1].strip()
+        elif not line.strip():
+            # blank line: end of the current logical CPU block
+            if core_id is not None and (
+                cpu_set is None or processor in cpu_set
+            ):
+                cores.add((physical_id, core_id))
+            processor = core_id = physical_id = None
+    return len(cores)
+
+
+def _count_physical_cores_affinity(cpu_set):
+    """Return a tuple (number of physical cores, exception) for the
+    logical CPUs in `cpu_set` (typically derived from the process CPU
+    affinity mask).
+
+    Same semantics as `_count_physical_cores`, but the count only accounts
+    for the logical CPUs in `cpu_set`, collapsing SMT/hyper-threading
+    siblings that share the same physical core. Only implemented for Linux,
+    where per-CPU topology information is readily available.
+    """
+    exception = None
+    cache_key = frozenset(cpu_set)
+
+    # First check if the value is cached
+    if cache_key in physical_cores_affinity_cache:
+        return physical_cores_affinity_cache[cache_key], exception
+
+    try:
+        if sys.platform == "linux":
+            cpu_count_physical = _count_physical_cores_linux(cache_key)
+        else:
+            raise NotImplementedError(f"unsupported platform: {sys.platform}")
+
+        # if cpu_count_physical < 1, we did not find a valid value
+        if cpu_count_physical < 1:
+            raise ValueError(f"found {cpu_count_physical} physical cores < 1")
+
+    except Exception as e:
+        exception = e
+        cpu_count_physical = "not found"
+
+    # Put the result in cache
+    physical_cores_affinity_cache[cache_key] = cpu_count_physical
+
+    return cpu_count_physical, exception
 
 
 def _count_physical_cores_win32():
     try:
-        cmd = "-Command (Get-CimInstance -ClassName Win32_Processor).NumberOfCores"
+        cmd = "-NoProfile -Command (Get-CimInstance -ClassName Win32_Processor).NumberOfCores"
         cpu_info = subprocess.run(
             f"powershell.exe {cmd}".split(),
             capture_output=True,
             text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         cpu_info = cpu_info.stdout.splitlines()
         return int(cpu_info[0])
-    except:
+    except Exception:
         pass  # fallback to wmic (older Windows versions; deprecated now)
 
     cpu_info = subprocess.run(
         "wmic CPU Get NumberOfCores /Format:csv".split(),
         capture_output=True,
         text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     cpu_info = cpu_info.stdout.splitlines()
     cpu_info = [
@@ -311,6 +449,16 @@ def _count_physical_cores_win32():
 def _count_physical_cores_darwin():
     cpu_info = subprocess.run(
         "sysctl -n hw.physicalcpu".split(),
+        capture_output=True,
+        text=True,
+    )
+    cpu_info = cpu_info.stdout
+    return int(cpu_info)
+
+
+def _count_physical_cores_freebsd():
+    cpu_info = subprocess.run(
+        "sysctl -n kern.smp.cores".split(),
         capture_output=True,
         text=True,
     )
