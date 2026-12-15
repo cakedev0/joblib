@@ -164,6 +164,47 @@ def test_memmap_based_array_reducing(tmpdir):
 
 @with_numpy
 @with_multiprocessing
+def test_small_array_memmapped_when_sent_again(tmpdir):
+    """An array under max_nbytes is pickled once, then memmapped"""
+    reducer = ArrayMemmapForwardReducer(10**6, lambda: tmpdir.strpath, "r", False)
+
+    def reconstruct(x):
+        cons, args = reducer(x)
+        return cons(*args)
+
+    a = np.arange(20_000, dtype=np.float64)
+    is_memmapped = []
+    for _ in range(3):
+        a_reconstructed = reconstruct(a)
+        np.testing.assert_array_equal(a_reconstructed, a)
+        is_memmapped.append(has_shareable_memory(a_reconstructed))
+    assert is_memmapped == [False, True, True]
+
+    # The arrays are tracked by identity, not by content.
+    assert not has_shareable_memory(reconstruct(a.copy()))
+
+    # A file per tiny array would cost more than pickling it.
+    tiny = np.arange(10, dtype=np.float64)
+    assert not any(has_shareable_memory(reconstruct(tiny)) for _ in range(3))
+
+
+def _is_memmapped(a, expected_sum):
+    assert a.sum() == expected_sum
+    return has_shareable_memory(a)
+
+
+@with_numpy
+@with_multiprocessing
+def test_parallel_memmaps_small_array_sent_with_each_task():
+    a = np.arange(20_000, dtype=np.float64)
+    is_memmapped = Parallel(n_jobs=2, batch_size=1, max_nbytes="1M")(
+        delayed(_is_memmapped)(a, a.sum()) for _ in range(10)
+    )
+    assert is_memmapped.count(False) == 1
+
+
+@with_numpy
+@with_multiprocessing
 @skipif(
     sys.platform != "win32", reason="PermissionError only easily triggerable on Windows"
 )
