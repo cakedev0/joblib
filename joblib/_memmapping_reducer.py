@@ -364,7 +364,8 @@ class ArrayMemmapForwardReducer(object):
     ----------
     max_nbytes: int
         Threshold to trigger memmapping of large arrays to files created
-        a folder.
+        a folder. Smaller arrays (of at least 100 kB) are also memmapped from
+        the second time they are reduced.
     temp_folder_resolver: callable
         An callable in charge of resolving a temporary folder name where files
         for backing memmapped arrays are created.
@@ -381,6 +382,10 @@ class ArrayMemmapForwardReducer(object):
         memory. This can be useful to avoid concurrent disk access when the
         same data array is passed to different worker processes.
     """
+
+    # Under this size, opening a memmap file in the worker costs more than
+    # unpickling the array.
+    _REPEATED_MIN_NBYTES = 100_000
 
     def __init__(
         self,
@@ -401,6 +406,7 @@ class ArrayMemmapForwardReducer(object):
             self._prewarm = prewarm
         self._prewarm = prewarm
         self._memmaped_arrays = _WeakArrayKeyMap()
+        self._pickled_small_arrays = _WeakArrayKeyMap()
         self._temporary_memmaped_filenames = set()
         self._unlink_on_gc_collect = unlink_on_gc_collect
 
@@ -425,6 +431,23 @@ class ArrayMemmapForwardReducer(object):
         }
         return ArrayMemmapForwardReducer, args, kwargs
 
+    def _is_sent_again(self, a):
+        """Whether an array under max_nbytes was already sent to the workers.
+
+        Such an array is pickled the first time, and dumped to a memmap file
+        when it is sent again: an array passed with each task (typically a
+        column of a dataframe) then costs one dump instead of one copy through
+        the pipe per task.
+        """
+        if a.nbytes < self._REPEATED_MIN_NBYTES:
+            return False
+        try:
+            self._pickled_small_arrays.get(a)
+            return True
+        except KeyError:
+            self._pickled_small_arrays.set(a, True)
+            return False
+
     def __call__(self, a):
         m = _get_backing_memmap(a)
         if m is not None and isinstance(m, np.memmap):
@@ -434,7 +457,7 @@ class ArrayMemmapForwardReducer(object):
         if (
             not a.dtype.hasobject
             and self._max_nbytes is not None
-            and a.nbytes > self._max_nbytes
+            and (a.nbytes > self._max_nbytes or self._is_sent_again(a))
         ):
             # check that the folder exists (lazily create the pool temp folder
             # if required)

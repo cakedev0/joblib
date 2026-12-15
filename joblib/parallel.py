@@ -305,6 +305,9 @@ class parallel_config:
         triggers automated memory mapping in temp_folder. Can be an int
         in Bytes, or a human-readable string, e.g., '1M' for 1 megabyte.
         Use None to disable memmapping of large arrays.
+        A smaller array (of at least 100 kB) is also memory mapped from the
+        second time it is passed to the workers, so that an array passed to
+        many tasks is not copied for each of them.
 
     mmap_mode: {None, 'r+', 'r', 'w+', 'c'}, default='r'
         Memmapping mode for numpy arrays passed to workers. None will
@@ -1099,6 +1102,9 @@ class Parallel(Logger):
         triggers automated memory mapping in temp_folder. Can be an int
         in Bytes, or a human-readable string, e.g., '1M' for 1 megabyte.
         Use None to disable memmapping of large arrays.
+        A smaller array (of at least 100 kB) is also memory mapped from the
+        second time it is passed to the workers, so that an array passed to
+        many tasks is not copied for each of them.
         Only active when ``backend="loky"`` or ``"multiprocessing"``.
     mmap_mode: {None, 'r+', 'r', 'w+', 'c'}, default='r'
         Memmapping mode for numpy arrays passed to workers. None will

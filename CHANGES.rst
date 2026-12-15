@@ -4,6 +4,12 @@ Release Notes
 In development
 --------------
 
+- ``Parallel`` with a process-based backend now also memory maps an array
+  smaller than ``max_nbytes`` (and of at least 100 kB) from the second time it
+  is passed to the workers. Passing the same pandas dataframe to many tasks no
+  longer copies its columns smaller than ``max_nbytes`` through the pipe for
+  each task.
+
 - Drop python 3.9 support. The oldest supported Python version
   is now Python 3.10.
   https://github.com/joblib/joblib/pull/1773
